@@ -271,7 +271,7 @@ function AUTOSSL.update_cert(data)
     AUTOSSL.client_initialized = true
   end
 
-  if not AUTOSSL.is_domain_whitelisted(data.domain, true) then
+  if not AUTOSSL.is_domain_whitelisted(data.domain, true, data.renew) then
     return "cert update is not allowed for domain " .. data.domain
   end
 
@@ -354,7 +354,7 @@ function AUTOSSL.check_renew(premature)
     end
 
     local domain = deserialized.domain
-    if not AUTOSSL.is_domain_whitelisted(domain, true) then
+    if not AUTOSSL.is_domain_whitelisted(domain, true, true) then
       if AUTOSSL.config.enabled_delete_not_whitelisted_domain then
         local err = AUTOSSL.storage:delete(key)
         if err then
@@ -573,10 +573,10 @@ function AUTOSSL.serve_tls_alpn_challenge()
   AUTOSSL.client:serve_tls_alpn_challenge()
 end
 
-function AUTOSSL.is_domain_whitelisted(domain, is_new_cert_needed)
+function AUTOSSL.is_domain_whitelisted(domain, is_new_cert_needed, is_renew)
   if domain_whitelist_callback then
     -- domain_whitelist_callback always first
-    return domain_whitelist_callback(domain, is_new_cert_needed) and domain or false
+    return domain_whitelist_callback(domain, is_new_cert_needed, is_renew) and domain or false
   end
   if domain_whitelist and domain_whitelist[domain] then
     -- exact match
