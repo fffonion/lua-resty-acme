@@ -576,7 +576,7 @@ end
 function AUTOSSL.is_domain_whitelisted(domain, is_new_cert_needed, is_renew)
   if domain_whitelist_callback then
     -- domain_whitelist_callback always first
-    return domain_whitelist_callback(domain, is_new_cert_needed, is_renew) and domain or false
+    return domain_whitelist_callback(domain, is_new_cert_needed, not not is_renew) and domain or false
   end
   if domain_whitelist and domain_whitelist[domain] then
     -- exact match

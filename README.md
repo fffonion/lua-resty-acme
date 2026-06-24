@@ -197,7 +197,7 @@ end}),
 which indicates whether the certificate is about to be served on incoming HTTP request (false) or new certificate is about to be requested (true). This allows to use cached values on hot path (serving requests) while fetching fresh data from storage for new certificates. One may also implement different logic, e.g. do extra checks before requesting new cert.
 
 A third argument `is_renew` is `true` when the call originates from the automatic
-renewal of an existing certificate, and `false`/`nil` for a brand-new certificate
+renewal of an existing certificate, and `false` for a brand-new certificate
 request or when serving. Since the second argument is `true` for both new issuance
 and renewal, this third argument lets the callback tell them apart — for example to
 rate-limit only brand-new certificates while never throttling renewals of domains
