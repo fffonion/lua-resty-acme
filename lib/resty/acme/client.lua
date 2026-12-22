@@ -56,6 +56,11 @@ local default_config = {
   challenge_start_callback = nil,
   -- the dict of dns providers, each provider should have following struct:
   dns_provider_accounts = {},
+  -- dns-01 propagation check: { timeout = 300, interval = 5, nameservers = nil,
+  -- authoritative = false, resolve = nil }
+  dns_propagation = nil,
+  -- prefix of the comment that tags the dns-01 records on the provider
+  dns_record_tag = nil,
 }
 
 local function new_httpc()
@@ -115,7 +120,7 @@ function _M.new(conf)
   -- TODO: catch error and return gracefully
   for _, c in ipairs(conf.enabled_challenge_handlers) do
     local handler = require("resty.acme.challenge." .. c)
-    self.challenge_handlers[c] = handler.new(self.storage)
+    self.challenge_handlers[c] = handler.new(self.storage, conf)
     if c == "dns-01" then
       local ok, err = self.challenge_handlers[c]:update_dns_provider_info(self.conf.dns_provider_accounts)
       if not ok then
@@ -446,7 +451,7 @@ local function watch_order_status(self, order_url, target)
             end
           end
         end
-        return nil, "challenge invalid: " .. table.concat(errors, "; ")
+        return nil, "challenge invalid: " .. table.concat(errors, "; "), "challenge_validation"
       end
     end
   end
@@ -544,8 +549,7 @@ function _M:finalize(finalize_url, order_url, csr)
   return body
 end
 
--- create certificate workflow, used in new cert or renewal
-function _M:order_certificate(domain_key, ...)
+local function order_certificate(self, registered, domain_key, ...)
   -- create new-order request
   local order_body, order_headers, err = self:new_order(...)
   if err then
@@ -558,7 +562,6 @@ function _M:order_certificate(domain_key, ...)
   local finalize_url = order_body.finalize
   local order_url = order_headers["location"]
   local authzs = order_body.authorizations or {}
-  local registered_challenges = {}
   local registered_challenge_count = 0
   local has_valid_challenge = false
 
@@ -581,15 +584,26 @@ function _M:order_certificate(domain_key, ...)
         end
         log(ngx_DEBUG, "challenge ", typ, ": ", challenge.token, " is ", challenge.status, ", skipping")
       elseif self.challenge_handlers[typ] then
-        local err = self.challenge_handlers[typ]:register_challenge(
+        local identifier = challenges.identifier and challenges.identifier.value
+        if identifier and challenges.wildcard then
+          identifier = "*." .. identifier
+        end
+        -- record the challenge first: a failed registration can leave state
+        -- (for example a DNS record) that the cleanup must remove
+        registered[#registered + 1] = {
+          typ = typ,
+          token = challenge.token,
+          identifier = identifier,
+        }
+        local err, category = self.challenge_handlers[typ]:register_challenge(
           challenge.token,
           challenge.token .. "." .. self.account_thumbprint,
-          {...}
+          {...},
+          identifier
         )
         if err then
-          return nil, "error registering challenge: " .. err
+          return nil, "error registering challenge: " .. err, category
         end
-        registered_challenges[registered_challenge_count + 1] = challenge.token
         registered_challenge_count = registered_challenge_count + 1
         log(ngx_DEBUG, "register challenge ", typ, ": ", challenge.token)
         if self.conf.challenge_start_callback then
@@ -614,9 +628,9 @@ function _M:order_certificate(domain_key, ...)
   end
 
   -- Wait until the order is ready
-  local order_status, err = watch_order_status(self, order_url, "ready")
+  local order_status, err, category = watch_order_status(self, order_url, "ready")
   if not order_status then
-    return nil, "error checking challenge: " .. err
+    return nil, "error checking challenge: " .. err, category
   end
 
   local domain_pkey, err = openssl.pkey.new(domain_key)
@@ -636,13 +650,35 @@ function _M:order_certificate(domain_key, ...)
 
   log(ngx_DEBUG, "order is completed: ", order_url)
 
-  for _, token in ipairs(registered_challenges) do
-    for _, ch in pairs(self.challenge_handlers) do
-      ch:cleanup_challenge(token, {...})
+  return cert, nil
+end
+
+-- create certificate workflow, used in new cert or renewal
+-- returns cert, err, category. category is "dns_provider", "dns_propagation"
+-- or "challenge_validation" when the error has one of these causes.
+function _M:order_certificate(domain_key, ...)
+  local registered = {}
+  local cert, err, category = order_certificate(self, registered, domain_key, ...)
+
+  -- clean up on every exit path, not only after success
+  for _, r in ipairs(registered) do
+    local cerr = self.challenge_handlers[r.typ]:cleanup_challenge(r.token, {...}, r.identifier)
+    if cerr then
+      log(ngx.WARN, "error cleaning up ", r.typ, " challenge ", r.token, ": ", cerr)
     end
   end
 
-  return cert, nil
+  return cert, err, category
+end
+
+-- Deletes the dns-01 records of interrupted orders that are older than
+-- max_age seconds. Returns the number of deleted records and an error string.
+function _M:sweep_dns_records(max_age)
+  local handler = self.challenge_handlers["dns-01"]
+  if not handler then
+    return 0
+  end
+  return handler:sweep(max_age)
 end
 
 function _M:serve_http_challenge()

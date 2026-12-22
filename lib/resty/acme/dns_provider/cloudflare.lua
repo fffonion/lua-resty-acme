@@ -1,8 +1,15 @@
 local http = require("resty.http")
-local cjson = require("cjson")
+local cjson = require("cjson.safe")
+
+local ngx_escape_uri = ngx.escape_uri
 
 local _M = {}
 local mt = {__index = _M}
+
+local ENDPOINT = "https://api.cloudflare.com/client/v4"
+local PER_PAGE = 100
+-- Cloudflare error code for "An identical record already exists."
+local ERR_IDENTICAL_RECORD = 81058
 
 function _M.new(token)
   if not token or token == "" then
@@ -10,9 +17,8 @@ function _M.new(token)
   end
 
   local self = setmetatable({
-    endpoint = "https://api.cloudflare.com/client/v4",
+    endpoint = ENDPOINT,
     httpc = nil,
-    token = token,
     zone = nil,
     headers = {
       ["Content-Type"] = "application/json",
@@ -24,160 +30,199 @@ function _M.new(token)
   return self
 end
 
-local function get_zone_id(self, fqdn)
-  local url = self.endpoint .. "/zones"
-  local resp, err = self.httpc:request_uri(url,
-    {
-      method = "GET",
-      headers = self.headers
-    }
-  )
-  if err then
-    return nil, err
+-- Never put the request headers in an error, they contain the token.
+local function api_error(body)
+  local errs = {}
+  if type(body) == "table" and type(body.errors) == "table" then
+    for _, e in ipairs(body.errors) do
+      errs[#errs + 1] = tostring(e.code) .. ": " .. tostring(e.message)
+    end
+  end
+  return table.concat(errs, ", ")
+end
+
+local function has_error_code(body, code)
+  if type(body) == "table" and type(body.errors) == "table" then
+    for _, e in ipairs(body.errors) do
+      if e.code == code then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function request(self, method, path, body)
+  local resp, err = self.httpc:request_uri(self.endpoint .. path, {
+    method = method,
+    headers = self.headers,
+    body = body and cjson.encode(body) or nil,
+  })
+  if not resp then
+    return nil, nil, err
   end
 
-  if resp and resp.status == 200 then
-    -- {
-    --   "result":
-    --     [{
-    --       "id":"12345abcde",
-    --       "name":"domain.com",
-    --       ...
-    --     }],
-    --   "result_info":{"page":1,"per_page":20,"total_pages":1,"count":1,"total_count":1},
-    --   "success":true,
-    --   "errors":[],
-    --   "messages":[]
-    -- }
-    local body = cjson.decode(resp.body)
+  local decoded = cjson.decode(resp.body or "")
+  if resp.status < 200 or resp.status >= 300 then
+    return nil, decoded, method .. " " .. path:gsub("%?.*", "") ..
+                         ": cloudflare returned status " .. resp.status ..
+                         " (" .. api_error(decoded) .. ")", resp.status
+  end
+
+  if type(decoded) ~= "table" then
+    return nil, nil, "json decode error"
+  end
+
+  return decoded
+end
+
+-- Returns every result of a paginated list request.
+local function list_all(self, path)
+  local results = {}
+  local page = 1
+  local sep = path:find("?", 1, true) and "&" or "?"
+  while true do
+    local body, _, err = request(self, "GET", path .. sep .. "per_page=" .. PER_PAGE .. "&page=" .. page)
     if not body then
-      return nil, "json decode error"
+      return nil, err
     end
+    for _, r in ipairs(body.result or {}) do
+      results[#results + 1] = r
+    end
+    local info = body.result_info
+    if type(info) ~= "table" or not info.total_pages or page >= info.total_pages then
+      return results
+    end
+    page = page + 1
+  end
+end
 
-    ngx.log(ngx.DEBUG, "[cloudflare] find zone ", fqdn, " in ", resp.body)
+-- v2 interface
 
-    for _, zone in ipairs(body.result) do
-      local start, _, err = fqdn:find(zone.name, 1, true)
-      if err then
-        return nil, err
-      end
-      if start then
+-- Finds the zone of fqdn: it tries fqdn, then each parent name. Only exact
+-- zone names match, so "example.com" never matches "badexample.com".
+function _M:find_zone(fqdn)
+  local name = fqdn:lower():gsub("%.$", "")
+  while name:find(".", 1, true) do
+    local body, _, err = request(self, "GET", "/zones?name=" .. ngx_escape_uri(name))
+    if not body then
+      return nil, err
+    end
+    for _, zone in ipairs(body.result or {}) do
+      if type(zone.name) == "string" and zone.name:lower() == name then
         self.zone = zone.name
-        ngx.log(ngx.DEBUG, "[cloudflare] zone id is ", zone.id, " for domain ", fqdn)
-        return zone.id
+        return {
+          id = zone.id,
+          name = zone.name,
+          nameservers = zone.name_servers,
+        }
       end
     end
-  else
-    return nil, "get_zone_id: cloudflare returned non 200 status: " .. resp.status .. " body: " .. resp.body
+    name = name:gsub("^[^.]*%.", "")
   end
 
   return nil, "no matched dns zone found"
 end
 
-function _M:post_txt_record(fqdn, content)
-  local zone_id, err = get_zone_id(self, fqdn)
-  if err then
-    return nil, "post_txt_record: " .. err
+local function find_txt_record_id(self, zone, fqdn, content)
+  local path = "/zones/" .. zone.id .. "/dns_records?type=TXT&name=" .. ngx_escape_uri(fqdn)
+  local records, err = list_all(self, path)
+  if not records then
+    return nil, err
   end
-  local url = self.endpoint .. "/zones/" .. zone_id .. "/dns_records"
-  local body = {
-    ["type"] = "TXT",
-    ["name"] = fqdn,
-    ["content"] = content
-  }
-  local resp, err = self.httpc:request_uri(url,
-    {
-      method = "POST",
-      headers = self.headers,
-      body = cjson.encode(body)
-    }
-  )
-  if err then
+  for _, r in ipairs(records) do
+    -- Cloudflare can return TXT content in quotes
+    if r.content == content or r.content == '"' .. content .. '"' then
+      return r.id
+    end
+  end
+  return nil, "record not found"
+end
+
+function _M:create_txt_record(zone, fqdn, content, comment)
+  local body, err_body, err = request(self, "POST", "/zones/" .. zone.id .. "/dns_records", {
+    type = "TXT",
+    name = fqdn,
+    content = content,
+    ttl = 60,
+    comment = comment,
+  })
+  if body then
+    if type(body.result) ~= "table" or not body.result.id then
+      return nil, "no record id in the response"
+    end
+    return body.result.id
+  end
+
+  -- a retry of the same challenge can find its own record
+  if has_error_code(err_body, ERR_IDENTICAL_RECORD) then
+    return find_txt_record_id(self, zone, fqdn, content)
+  end
+
+  return nil, err
+end
+
+function _M:delete_record(zone, record_id)
+  local body, _, err, status = request(self, "DELETE",
+    "/zones/" .. zone.id .. "/dns_records/" .. ngx_escape_uri(record_id))
+  if body or status == 404 then
+    return true
+  end
+  return nil, err
+end
+
+function _M:list_tagged_txt_records(zone, tag_prefix)
+  local path = "/zones/" .. zone.id .. "/dns_records?type=TXT&comment.startswith=" ..
+               ngx_escape_uri(tag_prefix)
+  local records, err = list_all(self, path)
+  if not records then
     return nil, err
   end
 
-  if resp.status == 400 then
-    ngx.log(ngx.INFO, "[cloudflare] ignoring possibly fine error: ", resp.body)
-    return true
-  elseif resp.status ~= 200 then
-    return false, "post_txt_record: cloudflare returned non 200 status: " .. resp.status .. " body: " .. resp.body
+  local out = {}
+  for _, r in ipairs(records) do
+    -- filter again in case the API ignores the filter
+    if type(r.comment) == "string" and r.comment:sub(1, #tag_prefix) == tag_prefix then
+      out[#out + 1] = { id = r.id, name = r.name, comment = r.comment }
+    end
   end
+  return out
+end
 
+-- v1 interface, kept for existing callers
+
+function _M:post_txt_record(fqdn, content)
+  local zone, err = self:find_zone(fqdn)
+  if not zone then
+    return nil, "post_txt_record: " .. err
+  end
+  local id
+  id, err = self:create_txt_record(zone, fqdn, content)
+  if not id then
+    return nil, "post_txt_record: " .. err
+  end
   return true
 end
 
-local function get_record_ids(self, zone_id, fqdn)
-  local url = self.endpoint .. "/zones/" .. zone_id .. "/dns_records"
-  local resp, err = self.httpc:request_uri(url,
-    {
-      method = "GET",
-      headers = self.headers
-    }
-  )
-  if err then
-    return nil, err
-  end
-
-  if resp and resp.status == 200 then
-    -- {
-    --   "result":
-    --     [{
-    --       "id":"12345abcdefghti",
-    --       "zone_id":"12345abcde",
-    --       "zone_name":"domain.com",
-    --       "name":"_acme-challenge.domain.com",
-    --       "type":"TXT",
-    --       "content":"record_content",
-    --       ...
-    --     }],
-    --   "success":true,
-    --   "errors":[],
-    --   "messages":[],
-    --   "result_info":{"page":1,"per_page":100,"count":1,"total_count":1,"total_pages":1}
-    -- }
-    local body = cjson.decode(resp.body)
-    if not body then
-      return nil, "json decode error"
-    end
-
-    local ids = {}
-    for _, record in ipairs(body.result) do
-      if fqdn == record.name then
-        ids[#ids+1] = record.id
-      end
-    end
-    return ids
-  end
-
-  return nil, "no matched dns record found"
-end
-
 function _M:delete_txt_record(fqdn)
-  local zone_id, err = get_zone_id(self, fqdn)
-  if err then
+  local zone, err = self:find_zone(fqdn)
+  if not zone then
     return nil, err
   end
 
-  local record_ids, err = get_record_ids(self, zone_id, fqdn)
-  if err then
+  local records
+  records, err = list_all(self, "/zones/" .. zone.id .. "/dns_records?type=TXT&name=" .. ngx_escape_uri(fqdn))
+  if not records then
     return nil, err
   end
 
-  for _, record_id in ipairs(record_ids) do
-      local url = self.endpoint .. "/zones/" .. zone_id .. "/dns_records/" .. record_id
-      local resp, err = self.httpc:request_uri(url,
-        {
-          method = "DELETE",
-          headers = self.headers
-        }
-      )
-      if err then
-        return nil, err
+  for _, record in ipairs(records) do
+    if record.name == fqdn then
+      local _, derr = self:delete_record(zone, record.id)
+      if derr then
+        return nil, "delete_txt_record: " .. derr
       end
-
-      if resp.status ~= 200 then
-        return nil, "delete_txt_record: cloudflare returned non 200 status: " .. resp.status .. " body: " .. resp.body
-      end
+    end
   end
 
   return true
