@@ -415,7 +415,50 @@ require("resty.acme.autossl").init({
 })
 ```
 
-By default, this library tries up to 5 minutes for DNS propagation. If the default TTL for dns provider is longer than that, user may want to tune up `challenge_start_delay` manually to wait longer.
+An account can list `zones` instead of, or in addition to, `domains`. The handler then uses the
+account whose zone is the closest parent of the domain. The match is on label boundaries, so
+`example.com` does not match `badexample.com`. A `domains` entry that matches the domain exactly
+takes priority over `zones`.
+
+```lua
+  dns_provider_accounts = {
+    {
+      name = "cloudflare_prod",
+      provider = "cloudflare",
+      secret = "apikey of cloudflare",
+      zones = { "example.com", "sub.example.org" },
+    },
+  },
+```
+
+By default, this library waits up to 5 minutes for DNS propagation, and checks the record on
+`8.8.8.8` and `8.8.4.4`. Set `dns_propagation` in the client config to change this:
+
+```lua
+  dns_propagation = {
+    -- the maximum time in seconds to wait for the record
+    timeout = 300,
+    -- the time in seconds between two checks
+    interval = 5,
+    -- the resolvers to query, as IP addresses
+    nameservers = { "8.8.8.8", "8.8.4.4" },
+    -- query the authoritative name servers of the zone instead, if the
+    -- provider returns them
+    authoritative = false,
+    -- optional function(hostname) that returns the IP address of a name server
+    resolve = nil,
+  },
+```
+
+The handler removes its records after every order, also when the order fails. It deletes a
+record by its provider ID, so that it never removes the record of another order. It also tags
+each record with the comment `<dns_record_tag> <unix time>` (default tag `lua-resty-acme`).
+To remove the records of an interrupted order, for example after a restart, call
+`client:sweep_dns_records(max_age)` regularly. It deletes the tagged and tracked records that
+are older than `max_age` seconds. Use a `max_age` that is longer than any order.
+
+`client:order_certificate()` returns a third value when an order fails because of the
+challenge: `dns_provider`, `dns_propagation` or `challenge_validation`.
 
 ## resty.acme.autossl
 
@@ -816,6 +859,28 @@ end
 ```
 
 Where `token` is the apikey, `fqdn` is the DNS record name to set record, and `content` is the value of the record.
+
+A provider can also implement the following functions. The `dns-01` handler then uses
+them, so that it can delete records by ID, check the authoritative name servers, and
+sweep stale records. All functions return `nil, err` on failure.
+
+```lua
+-- returns { id = "zone id", name = "zone name", nameservers = { "ns1.example.net" } }
+function _M:find_zone(fqdn)
+end
+
+-- returns the record id
+function _M:create_txt_record(zone, fqdn, content, comment)
+end
+
+-- returns true, also when the record does not exist
+function _M:delete_record(zone, record_id)
+end
+
+-- returns { { id = "record id", name = "record name", comment = "comment" } }
+function _M:list_tagged_txt_records(zone, comment_prefix)
+end
+```
 
 
 TODO

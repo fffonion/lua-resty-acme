@@ -1,8 +1,10 @@
 version: '3'
 services:
   pebble:
-    image: letsencrypt/pebble:latest
-    command: pebble -config /test/config/pebble-config.json -strict -dnsserver 10.30.50.3:8053
+    # Docker Hub has no Pebble images now. The GHCR images run the binary as
+    # the entrypoint, so the command has only the arguments.
+    image: ghcr.io/letsencrypt/pebble:latest
+    command: -config /test/config/pebble-config.json -strict -dnsserver 10.30.50.3:8053
     ports:
       - 14000:14000  # HTTPS ACME API
       - 15000:15000  # HTTPS Management API
@@ -12,10 +14,11 @@ services:
       acmenet:
         ipv4_address: 10.30.50.2
   challtestsrv:
-    image: letsencrypt/pebble-challtestsrv:latest
-    command: pebble-challtestsrv -defaultIPv6 "" -defaultIPv4 10.30.50.1
+    image: ghcr.io/letsencrypt/pebble-challtestsrv:latest
+    command: -defaultIPv6 "" -defaultIPv4 10.30.50.1
     ports:
       - 8055:8055  # HTTP Management API
+      - 8053:8053/tcp  # DNS, for the dns-01 propagation check in t/dns-01-e2e.t
     networks:
       acmenet:
         ipv4_address: 10.30.50.3
