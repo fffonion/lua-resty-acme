@@ -32,6 +32,7 @@ fi
 
 echo "Generate certs"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out /tmp/account.key
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out /tmp/account-ecc.key
 openssl req -newkey rsa:2048 -nodes -keyout /tmp/default.key -x509 -days 365 -out /tmp/default.pem -subj "/"
 
 openssl ecparam -name prime256v1 -genkey -out /tmp/default-ecc.key	

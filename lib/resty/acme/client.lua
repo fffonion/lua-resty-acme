@@ -218,9 +218,14 @@ function _M:jws(url, payload, nonce)
     end
   end
 
+  local jwk, alg, digest_alg, err = util.get_jwk(self.account_pkey)
+  if not jwk then
+    return nil, err
+  end
+
   local jws = {
     protected = {
-      alg = "RS256",
+      alg = alg,
       nonce = nonce,
       url = url
     },
@@ -229,16 +234,7 @@ function _M:jws(url, payload, nonce)
 
   -- TODO: much better handling
   if payload and payload.contact then
-    local params, err = self.account_pkey:get_parameters()
-    if not params then
-      return nil, "can't get parameters from account key: " .. (err or "nil")
-    end
-
-    jws.protected.jwk = {
-      e = encode_base64url(params.e:to_binary()),
-      kty = "RSA",
-      n = encode_base64url(params.n:to_binary())
-    }
+    jws.protected.jwk = jwk
 
     if self.eab_required then
       local eab_jws = {
@@ -272,9 +268,14 @@ function _M:jws(url, payload, nonce)
   -- if payload is not set, we are doing a POST-as-GET (https://tools.ietf.org/html/rfc8555#section-6.3)
   -- set it to empty string
   jws.payload = payload and encode_base64url(json.encode(payload)) or ""
-  local digest = openssl.digest.new("SHA256")
+  local digest = openssl.digest.new(digest_alg)
   digest:update(jws.protected .. "." .. jws.payload)
-  jws.signature = encode_base64url(self.account_pkey:sign(digest))
+  -- JWS carries ECDSA signatures as r || s rather than DER, no effect on RSA
+  local sig, err = self.account_pkey:sign(digest, nil, nil, { ecdsa_use_raw = true })
+  if not sig then
+    return nil, "failed to sign jws: " .. err
+  end
+  jws.signature = encode_base64url(sig)
 
   return json.encode(jws)
 end

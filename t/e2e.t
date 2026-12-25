@@ -329,3 +329,48 @@ set ecc key
 [warn]
 [error]
 
+=== TEST 5: EC account key
+--- http_config eval: ::make_http_config("'ecc'", "/tmp/account-ecc.key", "'http-01'", "acme", "file", "true")
+--- config
+    listen 5002;
+    listen 5001 ssl;
+    ssl_certificate /tmp/default.pem;
+    ssl_certificate_key /tmp/default.key;
+
+    ssl_certificate_by_lua_block {
+        require("resty.acme.autossl").ssl_certificate()
+    }
+
+    location /.well-known {
+        content_by_lua_block {
+            require("resty.acme.autossl").serve_http_challenge()
+        }
+    }
+
+    location ~ /t/(.+) {
+        set $domain $1;
+        content_by_lua_block {
+            local ngx_pipe = require "ngx.pipe"
+            local opts = {
+                merge_stderr = true,
+                buffer_size = 256000,
+            }
+            local out
+            local proc = ngx_pipe.spawn({'bash', '-c', "echo q |openssl s_client -host 127.0.0.1 -servername ".. ngx.var.domain .. " -port 5001|openssl x509 -noout -text && sleep 0.1"}, opts)
+            local data, err, partial = proc:stdout_read_all()
+            if ngx.re.match(data, ngx.var.domain) then
+                local f = io.open("/tmp/test5", "w")
+                f:write(data)
+                f:close()
+                ngx.say(data)
+            end
+            ngx.say(data or "error")
+        }
+    }
+--- request eval
+"GET /t/e2e-test5-$ENV{'tm'}"
+--- response_body_like eval
+"Pebble Intermediate.+id-ecPublicKey.+DNS:e2e-test5"
+--- no_error_log
+[warn]
+[error]
