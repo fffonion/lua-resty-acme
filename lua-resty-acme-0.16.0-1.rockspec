@@ -40,6 +40,6 @@ build = {
 
 dependencies = {
    "lua-resty-http >= 0.16.0",
-   "lua-resty-openssl >= 0.7.0",
+   "lua-resty-openssl >= 0.8.18",
    -- "luafilesystem ~> 1",
 }

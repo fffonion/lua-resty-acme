@@ -19,20 +19,61 @@ local encode_base64url = base64.encode_base64url
 local decode_base64url = base64.decode_base64url
 local errlog = require("ngx.errlog")
 
--- https://tools.ietf.org/html/rfc7638
-local function thumbprint(pkey)
-  local params = pkey:get_parameters()
+local NID_RSA = 6
+local NID_EC = 408
+
+-- https://tools.ietf.org/html/rfc7518#section-3.4, keyed by the NID of the curve
+local ec_curves = {
+  [415] = { crv = "P-256", alg = "ES256", digest = "SHA256", size = 32 },
+  [715] = { crv = "P-384", alg = "ES384", digest = "SHA384", size = 48 },
+  [716] = { crv = "P-521", alg = "ES512", digest = "SHA512", size = 66 },
+}
+
+-- returns the public JWK of the key, the JWS algorithm and the digest to sign with
+local function get_jwk(pkey)
+  local key_type = pkey:get_key_type()
+  key_type = key_type and key_type.nid
+  local params, err = pkey:get_parameters()
   if not params then
-    return nil, "could not extract account key parameters."
+    return nil, nil, nil, "could not extract account key parameters: " .. (err or "nil")
   end
 
-  local jwk_ordered =
-    string.format(
-    '{"e":"%s","kty":"%s","n":"%s"}',
-    encode_base64url(params.e:to_binary()),
-    "RSA",
-    encode_base64url(params.n:to_binary())
-  )
+  if key_type == NID_RSA then
+    return {
+      e = encode_base64url(params.e:to_binary()),
+      kty = "RSA",
+      n = encode_base64url(params.n:to_binary()),
+    }, "RS256", "SHA256"
+  elseif key_type == NID_EC then
+    local curve = ec_curves[params.group]
+    if not curve then
+      return nil, nil, nil, "unsupported curve in EC account key, expect P-256, P-384 or P-521"
+    end
+    return {
+      crv = curve.crv,
+      kty = "EC",
+      -- coordinates are always the full size of the curve, including leading zeros
+      x = encode_base64url(params.x:to_binary(curve.size)),
+      y = encode_base64url(params.y:to_binary(curve.size)),
+    }, curve.alg, curve.digest
+  end
+
+  return nil, nil, nil, "unsupported account key type, expect RSA or EC"
+end
+
+-- https://tools.ietf.org/html/rfc7638
+local function thumbprint(pkey)
+  local jwk, _, _, err = get_jwk(pkey)
+  if not jwk then
+    return nil, err
+  end
+
+  local jwk_ordered
+  if jwk.kty == "RSA" then
+    jwk_ordered = string.format('{"e":"%s","kty":"RSA","n":"%s"}', jwk.e, jwk.n)
+  else
+    jwk_ordered = string.format('{"crv":"%s","kty":"EC","x":"%s","y":"%s"}', jwk.crv, jwk.x, jwk.y)
+  end
   local digest = openssl.digest.new("SHA256"):final(jwk_ordered)
   return encode_base64url(digest), nil
 end
@@ -176,6 +217,7 @@ end
 return {
     encode_base64url = encode_base64url,
     decode_base64url = decode_base64url,
+    get_jwk = get_jwk,
     thumbprint = thumbprint,
     create_csr = create_csr,
     create_pkey = create_pkey,

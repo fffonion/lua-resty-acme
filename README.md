@@ -64,6 +64,8 @@ Create account private key and fallback certs:
 ```shell
 # create account key
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out /etc/openresty/account.key
+# or use an EC account key: P-256, P-384 or P-521 (not every CA accepts P-521)
+# openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out /etc/openresty/account.key
 # create fallback cert and key
 openssl req -newkey rsa:2048 -nodes -keyout /etc/openresty/default.key -x509 -days 365 -out /etc/openresty/default.pem
 ```
