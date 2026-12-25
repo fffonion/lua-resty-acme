@@ -1,6 +1,9 @@
 local reverse = string.reverse
 local find = string.find
 local sub = string.sub
+local byte = string.byte
+local char = string.char
+local floor = math.floor
 local openssl = require("resty.acme.openssl")
 
 -- https://tools.ietf.org/html/rfc8555 Page 10
@@ -144,6 +147,68 @@ local function check_chain_root_issuer(chain_pem, issuer_name)
   return false, "cert not found in PEM chain"
 end
 
+-- returns the unique identifier of a certificate, https://www.rfc-editor.org/rfc/rfc9773#section-4.1
+local function get_cert_id(cert_pem)
+  local cert, err = openssl.x509.new(cert_pem)
+  if not cert then
+    return nil, "failed to parse certificate: " .. (err or "nil")
+  end
+
+  if not cert.get_extension then
+    return nil, "reading certificate extensions requires lua-resty-openssl"
+  end
+  local ext = cert:get_extension("authorityKeyIdentifier")
+  if not ext then
+    return nil, "certificate has no authority key identifier"
+  end
+  -- "keyid:AA:BB:.." or "AA:BB:..", depending on the OpenSSL version. The text is used because
+  -- to_der() of lua-resty-openssl stops at the first zero byte
+  local text = ext:text()
+  local m = text and ngx.re.match(text, [[^(?:keyid:)?([0-9A-F]{2}(?::[0-9A-F]{2})*)\s*$]], "jom")
+  if not m then
+    return nil, "certificate has no key identifier of the authority"
+  end
+  local key_id = m[1]:gsub("(%x%x):?", function(hex) return char(tonumber(hex, 16)) end)
+
+  local serial, err = cert:get_serial_number()
+  if not serial then
+    return nil, "certificate has no serial number: " .. (err or "nil")
+  end
+  serial = serial:to_binary()
+  -- DER adds a zero byte if the first bit is set, to keep the number positive
+  if byte(serial, 1) >= 0x80 then
+    serial = "\0" .. serial
+  end
+
+  return encode_base64url(key_id) .. "." .. encode_base64url(serial)
+end
+
+-- returns the unix timestamp of a RFC 3339 date
+local function parse_rfc3339(value)
+  if type(value) ~= "string" then
+    return nil
+  end
+  local m = ngx.re.match(value,
+    [[^(\d{4})-(\d\d)-(\d\d)[Tt ](\d\d):(\d\d):(\d\d)(?:\.\d+)?(?:[Zz]|([+-])(\d\d):(\d\d))$]], "jo")
+  if not m then
+    return nil
+  end
+  local year, month, day = tonumber(m[1]), tonumber(m[2]), tonumber(m[3])
+  -- days since 1970-01-01, with years that start in March so that the leap day is last
+  if month <= 2 then
+    year = year - 1
+    month = month + 12
+  end
+  local days = 365 * year + floor(year / 4) - floor(year / 100) + floor(year / 400)
+               + floor((153 * (month - 3) + 2) / 5) + day - 719469
+  local time = days * 86400 + tonumber(m[4]) * 3600 + tonumber(m[5]) * 60 + tonumber(m[6])
+  if m[7] then
+    local offset = tonumber(m[8]) * 3600 + tonumber(m[9]) * 60
+    time = m[7] == "+" and time - offset or time + offset
+  end
+  return time
+end
+
 local function log(lvl, ...)
   -- log to error logs with our custom prefix, stack level
   -- and separator
@@ -180,5 +245,7 @@ return {
     create_csr = create_csr,
     create_pkey = create_pkey,
     check_chain_root_issuer = check_chain_root_issuer,
+    get_cert_id = get_cert_id,
+    parse_rfc3339 = parse_rfc3339,
     log = log,
 }
