@@ -225,6 +225,12 @@ In case of certificate request failure one may want to prevent ACME client to re
     end
 ```
 
+If the ACME server responds with a `Retry-After` header, for example when a rate limit is reached,
+the library waits for at least that long.
+
+If the ACME server can't be reached or the account can't be loaded, each Nginx worker waits for
+`failure_cooloff` seconds before it contacts the ACME server again, for any domain.
+
 ## tls-alpn-01 challenge
 
 tls-alpn-01 challenge is currently supported on Openresty `1.15.8.x`, `1.17.8.x` and `1.19.3.x`.
