@@ -227,8 +227,8 @@ function _M:jws(url, payload, nonce)
     payload = payload
   }
 
-  -- TODO: much better handling
-  if payload and payload.contact then
+  -- newAccount is signed with the key itself, everything else with the account URL
+  if self.directory and url == self.directory["newAccount"] then
     local params, err = self.account_pkey:get_parameters()
     if not params then
       return nil, "can't get parameters from account key: " .. (err or "nil")
