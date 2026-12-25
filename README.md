@@ -203,6 +203,27 @@ and renewal, this third argument lets the callback tell them apart — for examp
 rate-limit only brand-new certificates while never throttling renewals of domains
 that already have a certificate.
 
+### Put multiple domains in one certificate
+
+By default each domain gets its own certificate. `cert_names_callback` returns the names to put in the
+certificate for a domain instead. The first name is the one that the certificate is stored under, so the
+function should return the same first name for all of them:
+
+```lua
+cert_names_callback = function(domain, is_new_cert_needed)
+    local name = domain:gsub("^www%.", "")
+    return { name, "www." .. name }
+end
+```
+
+The function is called for each TLS handshake with `is_new_cert_needed` set to `false`, where only the first
+name is used, and with `true` before a certificate is requested or renewed. All names have to pass the
+challenge or no certificate is issued, so leave out the names that don't point to this server. A name that's
+left out gets the fallback certificate until the function returns it, then a new certificate is requested.
+
+`domain_whitelist` and `domain_whitelist_callback` are checked for the requested domain, not for the other
+names that the function returns. Only the `http-01` challenge is supported with multiple names.
+
 ### Define failure cooloff period
 
 In case of certificate request failure one may want to prevent ACME client to request another certificate immediatelly. By default, the cooloff period it is set to 300 seconds (5 minutes). It may be customized with `failure_cooloff` or with `failure_cooloff_callback` function, e.g. to implement exponential backoff.
@@ -446,6 +467,8 @@ default_config = {
   domain_whitelist = nil,
   -- restrict registering new cert only with domain checked by this function
   domain_whitelist_callback = nil,
+  -- function that returns the names to put in the certificate for a domain, http-01 only
+  cert_names_callback = nil,
   -- interval to wait before retrying after failed certificate request
   failure_cooloff = 300,
   -- function that returns interval to wait before retrying after failed certificate request

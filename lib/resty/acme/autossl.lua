@@ -38,6 +38,8 @@ local default_config = {
   domain_whitelist = nil,
   -- restrict registering new cert only with domain checked by this function
   domain_whitelist_callback = nil,
+  -- function that returns the names to put in the certificate for a domain, http-01 only
+  cert_names_callback = nil,
   -- certificate failure cooloff period, in seconds
   failure_cooloff = 300,
   -- certificate failure cooloff function, receives domain name and attempt count, should return cooloff period in seconds
@@ -77,6 +79,7 @@ local domain_pkeys = {}
 local domain_key_types, domain_key_types_count
 local domain_whitelist, domain_whitelist_callback, domain_wildcard_matcher
 local failure_cooloff_callback
+local cert_names_callback
 
 --[[
   certs_cache = {
@@ -108,6 +111,25 @@ reserved_words_re = "^(" .. reserved_words_re .. ")"
 
 function AUTOSSL.get_cert_from_cache(domain, typ)
   return certs_cache[typ]:get(domain)
+end
+
+-- returns the names to put in the certificate for the domain, the certificate
+-- is stored under the first one
+local function get_cert_names(domain, is_new_cert_needed)
+  local names = cert_names_callback and cert_names_callback(domain, is_new_cert_needed)
+  if not names or #names == 0 then
+    return { domain }
+  end
+  return names
+end
+
+local function has_name(names, domain)
+  for _, name in ipairs(names) do
+    if name == domain then
+      return true
+    end
+  end
+  return false
 end
 
 -- get cert from storage
@@ -162,7 +184,9 @@ local function get_certkey_parsed(domain, typ)
     end
     cache = {
       pkey = pkey,
-      cert = cert
+      cert = cert,
+      names = deserialized.names or { deserialized.domain or domain },
+      loaded_at = ngx.now(),
     }
     break
   end
@@ -215,15 +239,16 @@ local function update_cert_handler(data)
     log(ngx_INFO, ngx.now() - t,  "s spent in creating new ", typ, " private key")
   end
 
+  local names = data.names or { domain }
+
   -- create example.com automatically if we are creating *.example.com
-  local alt_domain
-  if domain:sub(1, 1) == "*" and AUTOSSL.config.wildcard_domain_in_san then
-    alt_domain = domain
+  if #names == 1 and domain:sub(1, 1) == "*" and AUTOSSL.config.wildcard_domain_in_san then
+    names = { domain:sub(3), domain }
     domain = domain:sub(3)
     log(ngx_INFO, "creating wildcard domain certificate using SAN")
   end
 
-  local cert, err = AUTOSSL.client:order_certificate(pkey, domain, alt_domain)
+  local cert, err = AUTOSSL.client:order_certificate(pkey, unpack(names))
   if err then
     log(ngx_ERR, "error updating cert for ", domain, " err: ", err)
     return err
@@ -231,6 +256,7 @@ local function update_cert_handler(data)
 
   local serialized = json.encode({
     domain = domain,
+    names = names,
     pkey = pkey,
     cert = cert,
     type = typ,
@@ -275,6 +301,13 @@ function AUTOSSL.update_cert(data)
     return "cert update is not allowed for domain " .. data.domain
   end
 
+  local names = get_cert_names(data.domain, true)
+  if not has_name(names, data.domain) then
+    log(ngx_INFO, "domain ", data.domain, " is not in the names returned by cert_names_callback, skipping")
+    return nil
+  end
+  -- from here on the domain is the one that the certificate is stored under
+  data = setmetatable({ domain = names[1], names = names }, { __index = data })
 
   -- If its failed in the past and its still cooling down
   -- we dont do anything right now
@@ -365,6 +398,12 @@ function AUTOSSL.check_renew(premature)
       else
         log(ngx_INFO, "domain ", domain, " not in whitelist but exists in storage, skipping renewal")
       end
+      goto continue
+    end
+
+    local primary = get_cert_names(domain, false)[1]
+    if primary ~= domain then
+      log(ngx_INFO, "domain ", domain, " is now in the certificate of ", primary, ", skipping renewal")
       goto continue
     end
 
@@ -502,6 +541,11 @@ function AUTOSSL.init(autossl_config, acme_config)
                       "security issues as all SNI will trigger a creation of certificate")
   end
 
+  cert_names_callback = autossl_config.cert_names_callback
+  if cert_names_callback and type(cert_names_callback) ~= "function" then
+    error("cert_names_callback must be a function, got " .. type(cert_names_callback))
+  end
+
   failure_cooloff_callback = autossl_config.failure_cooloff_callback
   if failure_cooloff_callback and type(failure_cooloff_callback) ~= "function" then
     error("failure_cooloff_callback must be a function, got " .. type(failure_cooloff_callback))
@@ -618,11 +662,24 @@ function AUTOSSL.ssl_certificate()
 
   end
 
+  local primary = get_cert_names(domain, false)[1]
+
   local chains_set_count = 0
   local chains_set = {}
 
   local get_cert_inline = function(i, typ)
-    local certkey, err = get_certkey_parsed(domain, typ)
+    local certkey, err = get_certkey_parsed(primary, typ)
+    if certkey and certkey ~= null and cert_names_callback and not has_name(certkey.names, domain) then
+      -- another worker may have added the domain since the certificate was cached
+      if ngx.now() - certkey.loaded_at >= CERTS_CACHE_NEG_TTL then
+        certs_cache[typ]:delete(primary)
+        certkey, err = get_certkey_parsed(primary, typ)
+      end
+      if certkey and certkey ~= null and not has_name(certkey.names, domain) then
+        log(ngx_DEBUG, "cert of ", primary, " doesn't include ", domain)
+        certkey = nil
+      end
+    end
     if err then
       log(ngx_ERR, "can't read key and cert from storage ", err)
     elseif certkey == null then
@@ -659,7 +716,7 @@ function AUTOSSL.ssl_certificate()
             log(ngx_ERR, "failed to create ", typ, " certificate for domain ", domain, ": ", err)
           elseif AUTOSSL.config.blocking then
             -- in blocking mode we can try to use the cert right away
-            certs_cache[typ]:delete(domain)
+            certs_cache[typ]:delete(primary)
             get_cert_inline(i, typ)
           end
         end
