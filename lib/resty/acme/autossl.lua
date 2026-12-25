@@ -77,6 +77,8 @@ local domain_pkeys = {}
 local domain_key_types, domain_key_types_count
 local domain_whitelist, domain_whitelist_callback, domain_wildcard_matcher
 local failure_cooloff_callback
+-- don't contact the ACME server before this time, per worker
+local client_retry_at = 0
 
 --[[
   certs_cache = {
@@ -223,10 +225,10 @@ local function update_cert_handler(data)
     log(ngx_INFO, "creating wildcard domain certificate using SAN")
   end
 
-  local cert, err = AUTOSSL.client:order_certificate(pkey, domain, alt_domain)
+  local cert, err, _, retry_after = AUTOSSL.client:order_certificate(pkey, domain, alt_domain)
   if err then
     log(ngx_ERR, "error updating cert for ", domain, " err: ", err)
-    return err
+    return err, retry_after
   end
 
   local serialized = json.encode({
@@ -255,20 +257,42 @@ local function update_cert_handler(data)
 
 end
 
--- locked wrapper for update_cert_handler
-function AUTOSSL.update_cert(data)
-  if not AUTOSSL.client_initialized then
-    local err = AUTOSSL.client:init()
-    if err then
-      log(ngx_ERR, "error during acme init: ", err)
-      return
-    end
-    local _ --[[kid]], err = AUTOSSL.client:new_account()
+local function init_client()
+  if AUTOSSL.client_initialized then
+    return true
+  end
+
+  local remaining = client_retry_at - ngx.now()
+  if remaining > 0 then
+    log(ngx_INFO, "acme init has failed, not trying again for another ", remaining, " seconds")
+    return false
+  end
+
+  local err, retry_after = AUTOSSL.client:init()
+  if err then
+    log(ngx_ERR, "error during acme init: ", err)
+  else
+    local _ --[[kid]]
+    _, err, retry_after = AUTOSSL.client:new_account()
     if err then
       log(ngx_ERR, "error during acme login: ", err)
-      return
     end
-    AUTOSSL.client_initialized = true
+  end
+
+  if err then
+    local cooloff = AUTOSSL.config.failure_cooloff or default_config.failure_cooloff
+    client_retry_at = ngx.now() + math.max(cooloff, retry_after or 0)
+    return false
+  end
+
+  AUTOSSL.client_initialized = true
+  return true
+end
+
+-- locked wrapper for update_cert_handler
+function AUTOSSL.update_cert(data)
+  if not init_client() then
+    return
   end
 
   if not AUTOSSL.is_domain_whitelisted(data.domain, true, data.renew) then
@@ -299,7 +323,8 @@ function AUTOSSL.update_cert(data)
     return nil
   end
 
-  err = update_cert_handler(data)
+  local retry_after
+  err, retry_after = update_cert_handler(data)
 
   local failure_count_key = certificate_failure_count_prefix .. data.domain
   if err then
@@ -309,6 +334,9 @@ function AUTOSSL.update_cert(data)
     local cooloff = AUTOSSL.config.failure_cooloff
     if failure_cooloff_callback then
       cooloff = failure_cooloff_callback(data.domain, count)
+    end
+    if retry_after then
+      cooloff = math.max(cooloff or 0, retry_after)
     end
     local now = ngx.now()
     AUTOSSL.storage:add(failure_lock_key, now + cooloff, cooloff)

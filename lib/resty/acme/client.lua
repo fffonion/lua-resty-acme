@@ -156,7 +156,7 @@ function _M:init()
     local status = resp and resp.status
     local content_type = resp and resp.headers and resp.headers["content-type"]
     return string.format("acme directory listing failed: status code %s, content-type %s",
-            status, content_type)
+            status, content_type), util.get_retry_after(resp and resp.headers)
   end
 
   if not self.directory["newNonce"] or
@@ -315,9 +315,10 @@ function _M:post(url, payload, headers, nonce)
   log(ngx_DEBUG, "acme request: ", url, " response: ", resp.body)
 
   local body
-  if resp.headers['Content-Type']:sub(1, 16) == "application/json" then
+  local content_type = resp.headers['Content-Type'] or ""
+  if content_type:sub(1, 16) == "application/json" then
     body = json.decode(resp.body)
-  elseif resp.headers['Content-Type']:sub(1, 24) == "application/problem+json" then
+  elseif content_type:sub(1, 24) == "application/problem+json" then
     body = json.decode(resp.body)
     if body.type == 'urn:ietf:params:acme:error:badNonce' and resp.headers["Replay-Nonce"] then
       if not nonce then
@@ -327,8 +328,10 @@ function _M:post(url, payload, headers, nonce)
         return nil, nil, "bad nonce: failed again, bailing out"
       end
     else
-      return nil, nil, body.detail or body.type
+      return nil, resp.headers, body.detail or body.type
     end
+  elseif resp.status >= 400 then
+    return nil, resp.headers, "unexpected response: status code " .. resp.status
   else
     body = resp.body
   end
@@ -366,7 +369,7 @@ function _M:new_account()
   local _, headers, err = self:post(self.directory["newAccount"], payload)
 
   if err then
-    return nil, "failed to create account: " .. err
+    return nil, "failed to create account: " .. err, util.get_retry_after(headers)
   end
 
   self.account_kid = headers["location"]
@@ -413,7 +416,7 @@ function _M:new_order(...)
   )
 
   if err then
-    return nil, nil, err
+    return nil, headers, err
   end
 
   return body, headers, nil
@@ -545,11 +548,12 @@ function _M:finalize(finalize_url, order_url, csr)
 end
 
 -- create certificate workflow, used in new cert or renewal
+-- returns the seconds to wait as fourth value if the server asks to retry later
 function _M:order_certificate(domain_key, ...)
   -- create new-order request
   local order_body, order_headers, err = self:new_order(...)
   if err then
-    return nil, "failed to create new order: " .. err
+    return nil, "failed to create new order: " .. err, nil, util.get_retry_after(order_headers)
   end
 
   log(ngx_DEBUG, "new order: ", json.encode(order_body))

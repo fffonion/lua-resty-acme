@@ -144,6 +144,20 @@ local function check_chain_root_issuer(chain_pem, issuer_name)
   return false, "cert not found in PEM chain"
 end
 
+-- returns the seconds to wait from a Retry-After header, which is either a number or a HTTP date
+local function get_retry_after(headers)
+  local value = headers and headers["Retry-After"]
+  if type(value) ~= "string" then
+    return nil
+  end
+  local seconds = tonumber(value)
+  if not seconds then
+    local time = ngx.parse_http_time(value)
+    seconds = time and time - ngx.time()
+  end
+  return seconds and seconds > 0 and seconds or nil
+end
+
 local function log(lvl, ...)
   -- log to error logs with our custom prefix, stack level
   -- and separator
@@ -180,5 +194,6 @@ return {
     create_csr = create_csr,
     create_pkey = create_pkey,
     check_chain_root_issuer = check_chain_root_issuer,
+    get_retry_after = get_retry_after,
     log = log,
 }
