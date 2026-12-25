@@ -452,6 +452,8 @@ default_config = {
   failure_cooloff_callback = nil,
   -- the threshold to renew a cert before it expires, in seconds
   renew_threshold = 7 * 86400,
+  -- also renew a cert when the CA suggests it, if the CA supports ACME Renewal Information (RFC 9773)
+  renewal_info = true,
   -- interval to check cert renewal, in seconds
   renew_check_interval = 6 * 3600,
   -- the store certificates
@@ -628,6 +630,27 @@ login or register an account.
 
 Create a certificate with one or more domains. Note that wildcard domains are not
 supported as it can only be verified by [dns-01](https://letsencrypt.org/docs/challenge-types/) challenge.
+
+[Back to TOC](#table-of-contents)
+
+### client:renew_certificate
+
+**syntax**: *cert, err = client:renew_certificate(cert, domain_key, domain,...)*
+
+Same as `client:order_certificate`, but tells the CA that the new certificate replaces `cert`, in PEM format.
+Let's Encrypt [exempts such renewals from its rate limits](https://letsencrypt.org/docs/rate-limits/#limit-exemptions).
+If the CA doesn't accept that, a normal order is created.
+
+[Back to TOC](#table-of-contents)
+
+### client:get_renewal_info
+
+**syntax**: *info, err, status = client:get_renewal_info(cert)*
+
+Get the time window in which the CA suggests to renew `cert`, in PEM format, as defined in
+[RFC 9773](https://www.rfc-editor.org/rfc/rfc9773). `info` has the fields `window_start` and `window_end` as
+unix timestamps, `retry_after` with the seconds to wait before asking again and `explanation_url` if
+the CA has one.
 
 [Back to TOC](#table-of-contents)
 

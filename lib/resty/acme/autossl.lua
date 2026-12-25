@@ -44,6 +44,8 @@ local default_config = {
   failure_cooloff_callback = nil,
   -- the threshold to renew a cert before it expires, in seconds
   renew_threshold = 7 * 86400,
+  -- also renew a cert when the CA suggests it, if the CA supports ACME Renewal Information (RFC 9773)
+  renewal_info = true,
   -- interval to check cert renewal, in seconds
   renew_check_interval = 6 * 3600,
   -- the store certificates
@@ -96,6 +98,7 @@ local domain_cache_key_prefix = "domain:"
 local account_private_key_prefix = "account_key:"
 local certificate_failure_lock_key_prefix = "failure_lock:"
 local certificate_failure_count_prefix = "failed_attempts:"
+local renewal_info_key_prefix = "renewal_info:"
 
 local reserved_words_re = table.concat({
   update_cert_lock_key_prefix,
@@ -103,6 +106,7 @@ local reserved_words_re = table.concat({
   account_private_key_prefix,
   certificate_failure_lock_key_prefix,
   certificate_failure_count_prefix,
+  renewal_info_key_prefix,
 }, '|')
 reserved_words_re = "^(" .. reserved_words_re .. ")"
 
@@ -223,7 +227,12 @@ local function update_cert_handler(data)
     log(ngx_INFO, "creating wildcard domain certificate using SAN")
   end
 
-  local cert, err = AUTOSSL.client:order_certificate(pkey, domain, alt_domain)
+  local cert, err
+  if data.replaces then
+    cert, err = AUTOSSL.client:renew_certificate(data.replaces, pkey, domain, alt_domain)
+  else
+    cert, err = AUTOSSL.client:order_certificate(pkey, domain, alt_domain)
+  end
   if err then
     log(ngx_ERR, "error updating cert for ", domain, " err: ", err)
     return err
@@ -320,6 +329,52 @@ function AUTOSSL.update_cert(data)
   return err
 end
 
+-- returns the time window in which the CA suggests to renew the cert. The second value is
+-- false if the CA can't be asked for other certs either
+local function get_renewal_window(key, cert)
+  local cert_id, err = util.get_cert_id(cert)
+  if not cert_id then
+    log(ngx_WARN, "can't get renewal information for ", key, ": ", err)
+    -- luaossl can't read extensions
+    return nil, openssl.x509.new(cert).get_extension ~= nil
+  end
+
+  local storage_key = renewal_info_key_prefix .. key
+  local serialized = AUTOSSL.storage:get(storage_key)
+  local window = serialized and json.decode(serialized)
+  if window and window.cert_id == cert_id then
+    return window, true
+  end
+
+  local client = AUTOSSL.client
+  if not client.directory then
+    local err = client:init()
+    if err then
+      log(ngx_WARN, "can't get renewal information: ", err)
+      return nil, false
+    end
+  end
+  if not client.directory["renewalInfo"] then
+    return nil, false
+  end
+
+  local info, err, status = client:get_renewal_info(cert)
+  if not info then
+    log(ngx_WARN, "can't get renewal information for ", key, ": ", err)
+    return nil, status ~= nil and status < 429
+  end
+  if info.explanation_url then
+    log(ngx_INFO, "the renewal window of ", key, " is explained at ", info.explanation_url)
+  end
+
+  info.cert_id = cert_id
+  local err = AUTOSSL.storage:set(storage_key, json.encode(info), info.retry_after)
+  if err then
+    log(ngx_WARN, "failed to store renewal information for ", key, ": ", err)
+  end
+  return info, true
+end
+
 function AUTOSSL.check_renew(premature)
 
   -- According to docs in https://github.com/openresty/lua-nginx-module#ngxtimerat, a premature
@@ -340,6 +395,7 @@ function AUTOSSL.check_renew(premature)
     log(ngx_ERR, "failed to get the list of certificates from storage, error: ", err)
     return
   end
+  local use_renewal_info = AUTOSSL.config.renewal_info
   for _, key in ipairs(keys) do
     local serialized, err = AUTOSSL.storage:get(key)
     if err or not serialized then
@@ -370,12 +426,21 @@ function AUTOSSL.check_renew(premature)
 
     local cert = openssl.x509.new(deserialized.cert)
     local _, not_after = cert:get_lifetime()
-    if not_after - now < AUTOSSL.config.renew_threshold then
+    local renew = not_after - now < AUTOSSL.config.renew_threshold
+    if not renew and use_renewal_info then
+      local window
+      window, use_renewal_info = get_renewal_window(key, deserialized.cert)
+      -- spread the renewals over the window, each cert always gets the same time
+      renew = window and window.window_start + ngx.crc32_short(window.cert_id) / 0xffffffff
+              * (window.window_end - window.window_start) < now + interval
+    end
+    if renew then
       local err = AUTOSSL.update_cert({
         domain = domain,
         renew = true,
         tries = 0,
         type = deserialized.type,
+        replaces = deserialized.cert,
       })
 
       if err then

@@ -392,7 +392,7 @@ function _M:new_nonce()
   end
 end
 
-function _M:new_order(...)
+local function new_order(self, replaces, ...)
   local domains = {...}
   if domains.n == 0 then
     return nil, nil, "at least one domains should be provided"
@@ -409,6 +409,7 @@ function _M:new_order(...)
   local body, headers, err = self:post(self.directory["newOrder"],
     {
       identifiers = identifiers,
+      replaces = replaces,
     }
   )
 
@@ -417,6 +418,56 @@ function _M:new_order(...)
   end
 
   return body, headers, nil
+end
+
+function _M:new_order(...)
+  return new_order(self, nil, ...)
+end
+
+--- Get the time window in which the CA suggests to renew a certificate
+--
+-- @param cert      The certificate in PEM format
+-- @return a table with window_start and window_end as unix timestamps, retry_after as the
+--         seconds to wait before asking again, and explanation_url if the CA has one.
+--         On error nil, the error and the HTTP status code if there was a response
+function _M:get_renewal_info(cert)
+  if not self.directory then
+    return nil, "client is not initialized"
+  end
+  local url = self.directory["renewalInfo"]
+  if not url then
+    return nil, "acme server doesn't support renewal information"
+  end
+
+  local cert_id, err = util.get_cert_id(cert)
+  if not cert_id then
+    return nil, err
+  end
+
+  local httpc = new_httpc()
+  local resp, err = httpc:request_uri(url .. "/" .. cert_id)
+  if err then
+    return nil, "renewal information request failed: " .. err
+  end
+  if resp.status ~= 200 then
+    return nil, "renewal information request failed: status code " .. resp.status, resp.status
+  end
+
+  local ok, info = pcall(json.decode, resp.body)
+  local window = ok and type(info) == "table" and info.suggestedWindow
+  local window_start = type(window) == "table" and util.parse_rfc3339(window["start"])
+  local window_end = type(window) == "table" and util.parse_rfc3339(window["end"])
+  if not window_start or not window_end or window_end <= window_start then
+    return nil, "renewal information response malformed", resp.status
+  end
+
+  local retry_after = tonumber(resp.headers["Retry-After"]) or 6 * 3600
+  return {
+    window_start = window_start,
+    window_end = window_end,
+    retry_after = math.min(math.max(retry_after, 60), 86400),
+    explanation_url = type(info.explanationURL) == "string" and info.explanationURL or nil,
+  }
 end
 
 local function watch_order_status(self, order_url, target)
@@ -545,9 +596,14 @@ function _M:finalize(finalize_url, order_url, csr)
 end
 
 -- create certificate workflow, used in new cert or renewal
-function _M:order_certificate(domain_key, ...)
+local function order_certificate(self, replaces, domain_key, ...)
   -- create new-order request
-  local order_body, order_headers, err = self:new_order(...)
+  local order_body, order_headers, err = new_order(self, replaces, ...)
+  if err and replaces then
+    -- for example if the certificate is already replaced or was issued to another account
+    log(ngx_WARN, "failed to create new order that replaces ", replaces, ": ", err, ", trying without")
+    order_body, order_headers, err = new_order(self, nil, ...)
+  end
   if err then
     return nil, "failed to create new order: " .. err
   end
@@ -643,6 +699,23 @@ function _M:order_certificate(domain_key, ...)
   end
 
   return cert, nil
+end
+
+function _M:order_certificate(domain_key, ...)
+  return order_certificate(self, nil, domain_key, ...)
+end
+
+-- same as order_certificate, but tells the server which certificate is replaced
+function _M:renew_certificate(cert, domain_key, ...)
+  local cert_id
+  if self.directory["renewalInfo"] then
+    local err
+    cert_id, err = util.get_cert_id(cert)
+    if not cert_id then
+      log(ngx_WARN, "can't get the identifier of the certificate to replace: ", err)
+    end
+  end
+  return order_certificate(self, cert_id, domain_key, ...)
 end
 
 function _M:serve_http_challenge()
