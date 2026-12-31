@@ -245,7 +245,8 @@ local function update_cert_handler(data)
 
   log(ngx_INFO, "new ", typ, " cert for ", domain, " is saved")
 
-  local lock_key = update_cert_lock_key_prefix .. domain
+  -- Use data.domain: in SAN mode, domain lost its "*." prefix above.
+  local lock_key = update_cert_lock_key_prefix .. data.domain
   local err = AUTOSSL.storage:delete(lock_key)
   if err then
     log(ngx.WARN,
@@ -292,7 +293,9 @@ function AUTOSSL.update_cert(data)
   -- you submit an order with different CSR while the previous order is still pending
   -- you will get the previous order (with `expires` capped to an integer second).
   local lock_key = update_cert_lock_key_prefix .. data.domain
-  local err = AUTOSSL.storage:add(lock_key, "1", CERTS_LOCK_TTL)
+  ngx.update_time()
+  local started = ngx.now()
+  local err = AUTOSSL.storage:add(lock_key, "1", AUTOSSL.lock_ttl or CERTS_LOCK_TTL)
   if err then
     log(ngx.INFO,
       "update is already running (lock key ", lock_key, " exists), current type ", data.type)
@@ -312,6 +315,18 @@ function AUTOSSL.update_cert(data)
     end
     local now = ngx.now()
     AUTOSSL.storage:add(failure_lock_key, now + cooloff, cooloff)
+
+    -- The long lock TTL covers a running order only. After a failure, keep
+    -- the lock for the default time, so it does not outlast the cooloff.
+    if AUTOSSL.lock_ttl and AUTOSSL.lock_ttl > CERTS_LOCK_TTL then
+      ngx.update_time()
+      local left = math.ceil(started + CERTS_LOCK_TTL - ngx.now())
+      if left > 0 then
+        AUTOSSL.storage:set(lock_key, "1", left)
+      else
+        AUTOSSL.storage:delete(lock_key)
+      end
+    end
   else
     AUTOSSL.storage:set(failure_count_key, 0)
   end
@@ -464,6 +479,9 @@ function AUTOSSL.init(autossl_config, acme_config)
   end
   acme_config.account_email = autossl_config.account_email
   acme_config.dns_provider_accounts = autossl_config.dns_provider_accounts
+  -- the dns-01 options can also be set in acme_config
+  acme_config.dns_propagation = autossl_config.dns_propagation or acme_config.dns_propagation
+  acme_config.dns_record_tag = autossl_config.dns_record_tag or acme_config.dns_record_tag
 
   local ech = autossl_config.enabled_challenge_handlers
   for _, ch in ipairs(ech) do
@@ -473,6 +491,15 @@ function AUTOSSL.init(autossl_config, acme_config)
     end
   end
   acme_config.enabled_challenge_handlers = ech
+
+  -- A dns-01 order waits for the propagation of each authorization in
+  -- sequence, so the update lock must also cover these waits.
+  AUTOSSL.lock_ttl = CERTS_LOCK_TTL
+  if AUTOSSL.dns_01_enabled then
+    local p = acme_config.dns_propagation
+    local authzs = autossl_config.wildcard_domain_in_san and 2 or 1
+    AUTOSSL.lock_ttl = CERTS_LOCK_TTL + (p and p.timeout or 300) * authzs
+  end
 
   acme_config.challenge_start_callback = function()
     ngx.log(ngx.INFO, "wait for ", autossl_config.challenge_start_delay, " seconds to continue")
