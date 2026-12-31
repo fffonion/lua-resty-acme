@@ -20,6 +20,9 @@ end
 
 local wait_backoff_series = {1, 1, 2, 3, 5, 8, 13, 21}
 
+-- The responses of these handlers expire in the storage after 3600 seconds.
+local SELF_EXPIRING = { ["http-01"] = true, ["tls-alpn-01"] = true }
+
 local TEST_TRY_NONCE_INFINITELY = not not os.getenv("TEST_TRY_NONCE_INFINITELY")
 
 local _M = {
@@ -56,6 +59,11 @@ local default_config = {
   challenge_start_callback = nil,
   -- the dict of dns providers, each provider should have following struct:
   dns_provider_accounts = {},
+  -- dns-01 propagation check: { timeout = 300, interval = 5, nameservers = nil,
+  -- authoritative = false, resolve = nil }
+  dns_propagation = nil,
+  -- prefix of the comment that tags the dns-01 records on the provider
+  dns_record_tag = nil,
 }
 
 local function new_httpc()
@@ -115,7 +123,7 @@ function _M.new(conf)
   -- TODO: catch error and return gracefully
   for _, c in ipairs(conf.enabled_challenge_handlers) do
     local handler = require("resty.acme.challenge." .. c)
-    self.challenge_handlers[c] = handler.new(self.storage)
+    self.challenge_handlers[c] = handler.new(self.storage, conf)
     if c == "dns-01" then
       local ok, err = self.challenge_handlers[c]:update_dns_provider_info(self.conf.dns_provider_accounts)
       if not ok then
@@ -320,12 +328,13 @@ function _M:post(url, payload, headers, nonce)
   elseif resp.headers['Content-Type']:sub(1, 24) == "application/problem+json" then
     body = json.decode(resp.body)
     if body.type == 'urn:ietf:params:acme:error:badNonce' and resp.headers["Replay-Nonce"] then
-      if not nonce then
+      -- Pebble rejects a share of the nonces on purpose. The tests retry until
+      -- one is accepted, instead of handling the problem body as a result.
+      if not nonce or TEST_TRY_NONCE_INFINITELY then
         log(ngx_WARN, "bad nonce: recoverable error, retrying")
         return self:post(url, payload, headers, resp.headers["Replay-Nonce"])
-      elseif not TEST_TRY_NONCE_INFINITELY then
-        return nil, nil, "bad nonce: failed again, bailing out"
       end
+      return nil, nil, "bad nonce: failed again, bailing out"
     else
       return nil, nil, body.detail or body.type
     end
@@ -446,7 +455,7 @@ local function watch_order_status(self, order_url, target)
             end
           end
         end
-        return nil, "challenge invalid: " .. table.concat(errors, "; ")
+        return nil, "challenge invalid: " .. table.concat(errors, "; "), "challenge_validation"
       end
     end
   end
@@ -544,8 +553,7 @@ function _M:finalize(finalize_url, order_url, csr)
   return body
 end
 
--- create certificate workflow, used in new cert or renewal
-function _M:order_certificate(domain_key, ...)
+local function order_certificate(self, registered, domain_key, ...)
   -- create new-order request
   local order_body, order_headers, err = self:new_order(...)
   if err then
@@ -558,7 +566,6 @@ function _M:order_certificate(domain_key, ...)
   local finalize_url = order_body.finalize
   local order_url = order_headers["location"]
   local authzs = order_body.authorizations or {}
-  local registered_challenges = {}
   local registered_challenge_count = 0
   local has_valid_challenge = false
 
@@ -581,15 +588,26 @@ function _M:order_certificate(domain_key, ...)
         end
         log(ngx_DEBUG, "challenge ", typ, ": ", challenge.token, " is ", challenge.status, ", skipping")
       elseif self.challenge_handlers[typ] then
-        local err = self.challenge_handlers[typ]:register_challenge(
+        local identifier = challenges.identifier and challenges.identifier.value
+        if identifier and challenges.wildcard then
+          identifier = "*." .. identifier
+        end
+        -- record the challenge first: a failed registration can leave state
+        -- (for example a DNS record) that the cleanup must remove
+        registered[#registered + 1] = {
+          typ = typ,
+          token = challenge.token,
+          identifier = identifier,
+        }
+        local err, category = self.challenge_handlers[typ]:register_challenge(
           challenge.token,
           challenge.token .. "." .. self.account_thumbprint,
-          {...}
+          {...},
+          identifier
         )
         if err then
-          return nil, "error registering challenge: " .. err
+          return nil, "error registering challenge: " .. err, category
         end
-        registered_challenges[registered_challenge_count + 1] = challenge.token
         registered_challenge_count = registered_challenge_count + 1
         log(ngx_DEBUG, "register challenge ", typ, ": ", challenge.token)
         if self.conf.challenge_start_callback then
@@ -614,9 +632,9 @@ function _M:order_certificate(domain_key, ...)
   end
 
   -- Wait until the order is ready
-  local order_status, err = watch_order_status(self, order_url, "ready")
+  local order_status, err, category = watch_order_status(self, order_url, "ready")
   if not order_status then
-    return nil, "error checking challenge: " .. err
+    return nil, "error checking challenge: " .. err, category
   end
 
   local domain_pkey, err = openssl.pkey.new(domain_key)
@@ -636,13 +654,47 @@ function _M:order_certificate(domain_key, ...)
 
   log(ngx_DEBUG, "order is completed: ", order_url)
 
-  for _, token in ipairs(registered_challenges) do
-    for _, ch in pairs(self.challenge_handlers) do
-      ch:cleanup_challenge(token, {...})
+  return cert, nil
+end
+
+-- create certificate workflow, used in new cert or renewal
+-- returns cert, err, category. category is "dns_provider", "dns_propagation"
+-- or "challenge_validation" when the error has one of these causes.
+function _M:order_certificate(domain_key, ...)
+  local registered = {}
+  -- Catch a raised error too, so that the cleanup below always runs
+  local ok, cert, err, category = pcall(order_certificate, self, registered, domain_key, ...)
+  if not ok then
+    cert, err, category = nil, "failed to order certificate: " .. tostring(cert), nil
+  end
+
+  -- The CA can still fetch a response after a failure that is not final,
+  -- for example when the registration of a later challenge fails. Keep the
+  -- responses that expire by themselves until the order has a final result.
+  local final = cert ~= nil or category == "challenge_validation"
+
+  -- clean up on every exit path, not only after success
+  for _, r in ipairs(registered) do
+    if final or not SELF_EXPIRING[r.typ] then
+      local handler = self.challenge_handlers[r.typ]
+      local cok, cerr = pcall(handler.cleanup_challenge, handler, r.token, {...}, r.identifier)
+      if not cok or cerr then
+        log(ngx.WARN, "error cleaning up ", r.typ, " challenge ", r.token, ": ", cerr)
+      end
     end
   end
 
-  return cert, nil
+  return cert, err, category
+end
+
+-- Deletes the dns-01 records of interrupted orders that are older than
+-- max_age seconds. Returns the number of deleted records and an error string.
+function _M:sweep_dns_records(max_age)
+  local handler = self.challenge_handlers["dns-01"]
+  if not handler then
+    return 0
+  end
+  return handler:sweep(max_age)
 end
 
 function _M:serve_http_challenge()

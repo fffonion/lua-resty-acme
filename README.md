@@ -2,7 +2,7 @@
 
 Automatic Let's Encrypt certificate serving (RSA + ECC) and pure Lua implementation of the ACMEv2 protocol.
 
-`http-01` and `tls-alpn-01` challenges are supported.
+`http-01`, `tls-alpn-01` and `dns-01` challenges are supported.
 
 ![Build Status](https://github.com/fffonion/lua-resty-acme/workflows/Tests/badge.svg) ![luarocks](https://img.shields.io/luarocks/v/fffonion/lua-resty-acme?color=%232c3e67) ![opm](https://img.shields.io/opm/v/fffonion/lua-resty-acme?color=%23599059)
 
@@ -152,11 +152,11 @@ domain_whitelist = { "domain1.com", "domain2.com", "domain3.com", "*.domain4.com
 To enable this library to create wildcard certificate, the following requirements must be met:
 
 - The wildcard domain appear exactly as `*.somedomain.com` in `domain_whitelist`.
-- `dns-01` challenge is enabled and a dns provider that has `domains` matching the domain is configured.
+- `dns-01` challenge is enabled and a dns provider account covers the domain, with `domains` or `zones`.
 
 Otherwise a non-wildcard certificate will be created as fallback.
 
-By default, the wildcard domain `*.example.com` will appear in Common Name. When `wildcard_domain_in_san` is set to `true` however, a cert with Common Name `example.com` and Subject Alternate Name `*.example.com` will be created. Note both `*.example.com` and `example.com` should appear in `dns_provider_accounts`.
+By default, the wildcard domain `*.example.com` will appear in Common Name. When `wildcard_domain_in_san` is set to `true` however, a cert with Common Name `example.com` and Subject Alternate Name `*.example.com` will be created. With `domains`, list both `*.example.com` and `example.com` in `dns_provider_accounts`. One `zones = { "example.com" }` entry covers both.
 
 ## Advanced Usage
 
@@ -415,7 +415,65 @@ require("resty.acme.autossl").init({
 })
 ```
 
-By default, this library tries up to 5 minutes for DNS propagation. If the default TTL for dns provider is longer than that, user may want to tune up `challenge_start_delay` manually to wait longer.
+An account can list `zones` instead of, or in addition to, `domains`. The handler then uses the
+account whose zone is the closest parent of the domain. The match is on label boundaries, so
+`example.com` does not match `badexample.com`. A `domains` entry that matches the domain exactly
+takes priority over `zones`. Each account must have a unique `name`.
+
+**Upgrade note:** before this version, two accounts could have the same `name`. Now the client
+returns an error for such a configuration, and `autossl.init` fails. Rename duplicate accounts
+before you upgrade.
+
+```lua
+  dns_provider_accounts = {
+    {
+      name = "cloudflare_prod",
+      provider = "cloudflare",
+      secret = "apikey of cloudflare",
+      zones = { "example.com", "sub.example.org" },
+    },
+  },
+```
+
+By default, this library waits up to 5 minutes for DNS propagation, and checks the record on
+`8.8.8.8`, or on `8.8.4.4` if `8.8.8.8` does not answer. The first resolver in the list that
+answers decides each check. Set `dns_propagation` in the client config to change this:
+
+```lua
+  dns_propagation = {
+    -- the maximum time in seconds to wait for the record
+    timeout = 300,
+    -- the time in seconds between two checks
+    interval = 5,
+    -- the resolvers to query, in order. An entry is an IP address, or { ip, port }.
+    nameservers = { "8.8.8.8", "8.8.4.4" },
+    -- query the authoritative name servers of the zone instead, if the
+    -- provider returns them
+    authoritative = false,
+    -- optional function(hostname) that returns the IP address of a name server
+    resolve = nil,
+  },
+```
+
+The handler removes its records after every order, also when the order fails. With a provider
+that has the ID-based functions (see [DNS providers](#dns-providers), for example `cloudflare`),
+it deletes a record by its ID, so that it never removes the record of another order. With
+another provider, it deletes the records with the same name and content (`dynv6` and
+`dnspod-intl` do this). A provider with the ID-based functions also tags each record with the
+comment `<dns_record_tag> <unix time>` (default tag `lua-resty-acme`).
+
+To remove the records of an interrupted order, for example after a restart, call
+`client:sweep_dns_records(max_age)` regularly, on one worker only. It deletes the tracked
+records and, in the zones of each account, the tagged records that are older than `max_age`
+seconds. Only providers with `list_tagged_txt_records` (currently `cloudflare`) tag records.
+For other providers, the sweep removes only the records that still have a tracking entry. A
+tracking entry expires 7 days after its newest record, and with `shm` storage a restart loses
+it. Use a `max_age` that is longer than any order and much shorter than 7 days. With `autossl`, call
+`require("resty.acme.autossl").client:sweep_dns_records(max_age)`. `autossl` also takes
+`dns_propagation` and `dns_record_tag` in its config.
+
+`client:order_certificate()` returns a third value when an order fails because of the
+challenge: `dns_provider`, `dns_propagation` or `challenge_validation`.
 
 ## resty.acme.autossl
 
@@ -470,12 +528,19 @@ default_config = {
   enabled_delete_not_whitelisted_domain = false,
   -- the dict of dns providers, each provider should have following struct:
   -- {
-  --   name = "prod_account",
-  --   provider = "provider_name", -- "cloudflare" or "dynv6"
+  --   name = "prod_account", -- must be unique
+  --   provider = "provider_name", -- "cloudflare", "dynv6" or "dnspod-intl"
   --   secret  = "the api key or token",
   --   domains = { "example.com", "*.example.com" }, -- the list of domains that can be used with this provider
+  --   zones = { "example.org" }, -- or the zones that this account manages
   -- }
   dns_provider_accounts = {},
+  -- the dns-01 propagation check, see the dns-01 section. nil uses acme_config.dns_propagation,
+  -- or the defaults
+  dns_propagation = nil,
+  -- the tag in the comment of each dns-01 record. nil uses acme_config.dns_record_tag,
+  -- or "lua-resty-acme"
+  dns_record_tag = nil,
   -- if enabled, wildcard domains like *.example.com will be created as SAN and CN will be example.com
   wildcard_domain_in_san = false,
 }
@@ -553,7 +618,7 @@ default_config = {
   storage_config = {
     shm_name = "acme"
   },
-  -- the challenge types enabled, selection of `http-01` and `tls-alpn-01`
+  -- the challenge types enabled, selection of `http-01`, `tls-alpn-01` and `dns-01`
   enabled_challenge_handlers = {"http-01"},
   -- select preferred root CA issuer's Common Name if appliable
   preferred_chain = nil,
@@ -624,10 +689,13 @@ login or register an account.
 
 ### client:order_certificate
 
-**syntax**: *err = client:order_certificate(domain,...)*
+**syntax**: *cert, err, category = client:order_certificate(domain_key, domain,...)*
 
-Create a certificate with one or more domains. Note that wildcard domains are not
-supported as it can only be verified by [dns-01](https://letsencrypt.org/docs/challenge-types/) challenge.
+Create a certificate with one or more domains. A wildcard domain needs the
+[dns-01](https://letsencrypt.org/docs/challenge-types/) challenge.
+
+On failure, `category` is `"dns_provider"`, `"dns_propagation"` or
+`"challenge_validation"` when the error has one of these causes, and nil otherwise.
 
 [Back to TOC](#table-of-contents)
 
@@ -810,12 +878,46 @@ function _M:post_txt_record(fqdn, content)
   return ok, err
 end
 
-function _M:delete_txt_record(fqdn)
+function _M:delete_txt_record(fqdn, content)
   return ok, err
 end
 ```
 
 Where `token` is the apikey, `fqdn` is the DNS record name to set record, and `content` is the value of the record.
+
+The `dns-01` handler passes `content` to `delete_txt_record`. A provider that ignores
+it deletes every TXT record with the name, also the record of another challenge for the
+same name (for example the apex and the wildcard domain). Use the content to delete only
+the matching record, or implement the functions below.
+
+A provider can also implement the following functions. The `dns-01` handler then uses
+them, so that it can delete records by ID, check the authoritative name servers, and
+sweep stale records. The handler uses them only when `find_zone`, `create_txt_record` and
+`delete_record` all exist. `list_tagged_txt_records` and `find_txt_record` are optional.
+All functions return `nil, err` on failure.
+
+```lua
+-- returns { id = "zone id", name = "zone name", nameservers = { "ns1.example.net" } }
+function _M:find_zone(fqdn)
+end
+
+-- returns the record id
+function _M:create_txt_record(zone, fqdn, content, comment)
+end
+
+-- returns true, also when the record does not exist
+function _M:delete_record(zone, record_id)
+end
+
+-- returns { { id = "record id", name = "record name", comment = "comment" } }
+function _M:list_tagged_txt_records(zone, comment_prefix)
+end
+
+-- returns the id of the TXT record with this name and content, or nil if there
+-- is none. The handler uses it when a create request failed without a record id.
+function _M:find_txt_record(zone, fqdn, content)
+end
+```
 
 
 TODO
