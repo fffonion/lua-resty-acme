@@ -144,13 +144,14 @@ jobs:
         git clone https://github.com/openresty/lua-resty-core.git ../lua-resty-core -b ${{ matrix.lua_resty_core }}
         git clone https://github.com/openresty/lua-resty-lrucache.git ../lua-resty-lrucache
         git clone https://github.com/openresty/lua-resty-redis.git ../lua-resty-redis
+        git clone https://github.com/openresty/lua-resty-dns.git ../lua-resty-dns
         git clone -b v0.15 https://github.com/ledgetech/lua-resty-http ../lua-resty-http
         git clone https://github.com/fffonion/lua-resty-openssl ../lua-resty-openssl
         git clone -b 0.3.0 https://github.com/spacewander/luafilesystem ../luafilesystem-ffi
         git clone https://github.com/jkeys089/lua-resty-hmac ../lua-resty-hmac && pushd ../lua-resty-hmac && git checkout 79a4929 && popd
         git clone https://github.com/iresty/lua-typeof ../lua-typeof
         git clone https://github.com/api7/lua-resty-etcd ../lua-resty-etcd -b v1.4.4
-        cp -r ../lua-resty-lrucache/lib/* ../lua-resty-redis/lib/* ../lua-resty-http/lib/* ../lua-resty-openssl/lib/* ../lua-typeof/lib/* ../lua-resty-etcd/lib/* ../lib/
+        cp -r ../lua-resty-lrucache/lib/* ../lua-resty-redis/lib/* ../lua-resty-dns/lib/* ../lua-resty-http/lib/* ../lua-resty-openssl/lib/* ../lua-typeof/lib/* ../lua-resty-etcd/lib/* ../lib/
         cp ../luafilesystem-ffi/lfs_ffi.lua ../lib/
         find ../lib
 

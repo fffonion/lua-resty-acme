@@ -169,7 +169,7 @@ __DATA__
 --- request eval
 "GET /t/e2e-test1-$ENV{'tm'}"
 --- response_body_like eval
-"Pebble Intermediate.+CN\\s*=\\s*e2e-test1.+rsaEncryption"
+"Pebble Intermediate.+rsaEncryption.+DNS:e2e-test1"
 --- no_error_log
 [warn]
 [error]
@@ -230,8 +230,7 @@ __DATA__
 --- request eval
 "GET /t/e2e-test2-$ENV{'tm'}"
 --- response_body_like eval
-"Pebble Intermediate.+CN\\s*=\\s*e2e-test2.+rsaEncryption.+Pebble Intermediate.+CN\\s*=\\s*e2e-test2.+id-ecPublicKey
-"
+"Pebble Intermediate.+rsaEncryption.+DNS:e2e-test2.+Pebble Intermediate.+id-ecPublicKey.+DNS:e2e-test2"
 --- no_error_log
 [warn]
 [error]
@@ -260,6 +259,10 @@ set ecc key
                 buffer_size = 256000,
             }
             local out
+            -- The handler sets the ALPN protocol on the first handshake, which
+            -- is too late for that handshake. Make one connection first, so
+            -- that the connection of the CA negotiates acme-tls/1.
+            ngx_pipe.spawn({'bash', '-c', "echo q |openssl s_client -connect 127.0.0.1:5001 -servername prime.invalid -alpn acme-tls/1 >/dev/null 2>&1; true"}, opts):stdout_read_all()
             for i=0,15,1 do
                 local proc = ngx_pipe.spawn({'bash', '-c', "echo q |openssl s_client -host 127.0.0.1 -servername ".. ngx.var.domain .. " -port 5101|openssl x509 -noout -text && sleep 0.1"}, opts)
                 local data, err, partial = proc:stdout_read_all()
@@ -278,7 +281,7 @@ set ecc key
 --- request eval
 "GET /t/e2e-test3-$ENV{'tm'}"
 --- response_body_like eval
-"Pebble Intermediate.+CN\\s*=\\s*e2e-test3.+rsaEncryption"
+"Pebble Intermediate.+rsaEncryption.+DNS:e2e-test3"
 --- no_error_log
 [warn]@we allow warn here since we are using plain FFI mode for resty.openssl.ssl
 [error]
@@ -324,7 +327,7 @@ set ecc key
 --- request eval
 "GET /t/e2e-test1-$ENV{'tm'}"
 --- response_body_like eval
-"Pebble Intermediate.+CN\\s*=\\s*e2e-test1.+rsaEncryption"
+"Pebble Intermediate.+rsaEncryption.+DNS:e2e-test1"
 --- no_error_log
 [warn]
 [error]
