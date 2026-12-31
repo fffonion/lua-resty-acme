@@ -46,6 +46,22 @@ local function request(self, uri, body)
   return resp
 end
 
+-- The API returns HTTP 200 also for an error. The status code in the body
+-- tells the result, and "1" is success.
+local function api_result(action, resp, ok_codes)
+  local ok, body = pcall(cjson.decode, resp.body)
+  local status = ok and type(body) == "table" and type(body.status) == "table" and body.status
+  if resp.status == 200 and status and ok_codes[tostring(status.code)] then
+    return true
+  end
+  return nil, action .. ": dnspod returned " .. resp.status .. " " ..
+              tostring(status and status.code) .. ": " .. tostring(status and status.message)
+end
+
+local CREATE_OK = { ["1"] = true }
+-- 8 is "Invalid record id": the record is already gone
+local REMOVE_OK = { ["1"] = true, ["8"] = true }
+
 local function get_base_domain(domain)
   local parts = {}
   for part in domain:gmatch("([^.]+)") do
@@ -62,6 +78,43 @@ local function get_base_domain(domain)
     local subdomain = table.concat(parts, ".")
     return subdomain, base_domain
   end
+end
+
+-- Returns the IDs of the TXT records with this name. With content, only the
+-- record with that content matches.
+local function get_record_id(self, fqdn, content)
+  local sub, base = get_base_domain(fqdn)
+
+  ngx.log(ngx.DEBUG, "[dnspod-intl] base domain is ", base, " subdomain is ", sub)
+
+  local resp, err = request(self, "Record.List", {
+    domain = base,
+    sub_domain = sub,
+  })
+
+  if err then
+    return nil, "get_record_id: " .. err
+  end
+
+  local ok, body = pcall(cjson.decode, resp.body)
+  if not ok or type(body) ~= "table" then
+    return nil, "get_record_id: json decode error"
+  end
+  -- with error_on_empty = "no", only a failed request has no records list
+  if type(body.records) ~= "table" then
+    local status = type(body.status) == "table" and body.status or {}
+    return nil, "get_record_id: dnspod returned " .. tostring(status.code) .. ": " .. tostring(status.message)
+  end
+
+  local records = {}
+
+  for _, record in ipairs(body.records) do
+    if record.type == "TXT" and (not content or record.value == content) then
+      records[#records+1] = record.id
+    end
+  end
+
+  return records 
 end
 
 function _M:post_txt_record(fqdn, content)
@@ -82,42 +135,23 @@ function _M:post_txt_record(fqdn, content)
     return nil, "post_txt_record: " .. err
   end
 
-  if resp.status ~= 200 then
-    return nil, "post_txt_record: dnspod returned non 200 status: " .. resp.status .. " body: " .. resp.body
+  local ok, cerr = api_result("post_txt_record", resp, CREATE_OK)
+  if ok then
+    return true
   end
 
-  return true
+  -- The API rejects an identical record, for example one that a failed
+  -- cleanup left. The error code for this case is not documented for the
+  -- international API, so look the record up instead.
+  local ids = get_record_id(self, fqdn, content)
+  if ids and #ids > 0 then
+    return true
+  end
+  return nil, cerr
 end
 
-local function get_record_id(self, fqdn)
-  local sub, base = get_base_domain(fqdn)
-
-  ngx.log(ngx.DEBUG, "[dnspod-intl] base domain is ", base, " subdomain is ", sub)
-
-  local resp, err = request(self, "Record.List", {
-    domain = base,
-    sub_domain = sub,
-  })
-
-  if err then
-    return nil, "get_record_id: " .. err
-  end
-
-  local body = cjson.decode(resp.body)
-
-  local records = {}
-
-  for _, record in ipairs(body.records) do
-    if record.type == "TXT" then
-      records[#records+1] = record.id
-    end
-  end
-
-  return records 
-end
-
-function _M:delete_txt_record(fqdn)
-  local record_ids, err = get_record_id(self, fqdn)
+function _M:delete_txt_record(fqdn, content)
+  local record_ids, err = get_record_id(self, fqdn, content)
   if err then
     return nil, "get_record_id: " .. err
   end
@@ -132,8 +166,10 @@ function _M:delete_txt_record(fqdn)
       return nil, err
     end
 
-    if resp.status ~= 200 then
-      return nil, "delete_txt_record: dnspod returned non 200 status: " .. resp.status .. " body: " .. resp.body
+    local ok
+    ok, err = api_result("delete_txt_record", resp, REMOVE_OK)
+    if not ok then
+      return nil, err
     end
   end
 

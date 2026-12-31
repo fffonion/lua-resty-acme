@@ -50,19 +50,27 @@ local function get_zone_id(self, fqdn)
       return nil, "json decode error"
     end
 
+    -- the longest zone that contains the name on a label boundary
+    local best
     for _, zone in ipairs(body) do
-      local start, _, err = fqdn:find(zone.name, 1, true)
-      if err then
-        return nil, err
+      local z = zone.name
+      if type(z) == "string" and (fqdn == z or fqdn:sub(-#z - 1) == "." .. z)
+         and (not best or #z > #best.name) then
+        best = zone
       end
-      if start then
-        self.zone = zone.name
-        return zone.id
-      end
+    end
+    if best then
+      self.zone = best.name
+      return best.id
     end
   end
 
   return nil, "no matched dns zone found"
+end
+
+-- dynv6 stores the name relative to the zone, and "" for the apex
+local function relative_name(fqdn, zone)
+  return fqdn == zone and "" or fqdn:sub(1, -#zone - 2)
 end
 
 function _M:post_txt_record(fqdn, content)
@@ -73,7 +81,7 @@ function _M:post_txt_record(fqdn, content)
   local url = self.endpoint .. "/zones/" .. zone_id .. "/records"
   local body = {
     ["type"] = "TXT",
-    ["name"] = fqdn:gsub("." .. self.zone, ""),
+    ["name"] = relative_name(fqdn, self.zone),
     ["data"] = content
   }
   local resp, err = self.httpc:request_uri(url,
@@ -94,7 +102,14 @@ function _M:post_txt_record(fqdn, content)
   return true
 end
 
-local function get_record_ids(self, zone_id, fqdn)
+-- dynv6 can return TXT data in quotes
+local function same_content(data, content)
+  return data == content or data == '"' .. content .. '"'
+end
+
+-- Returns the IDs of the TXT records with this name. With content, only the
+-- record with that content matches.
+local function get_record_ids(self, zone_id, fqdn, content)
   local url = self.endpoint .. "/zones/" .. zone_id .. "/records"
   local resp, err = self.httpc:request_uri(url,
     {
@@ -124,13 +139,11 @@ local function get_record_ids(self, zone_id, fqdn)
       return nil, "json decode error"
     end
 
+    local name = relative_name(fqdn, self.zone)
     local ids = {}
     for _, record in ipairs(body) do
-      local start, _, err = fqdn:find(record.name, 1, true)
-      if err then
-        return nil, err
-      end
-      if start then
+      if record.type == "TXT" and record.name == name
+         and (not content or same_content(record.data, content)) then
         ids[#ids+1] = record.id
       end
     end
@@ -140,13 +153,13 @@ local function get_record_ids(self, zone_id, fqdn)
   return nil, "no matched dns record found"
 end
 
-function _M:delete_txt_record(fqdn)
+function _M:delete_txt_record(fqdn, content)
   local zone_id, err = get_zone_id(self, fqdn)
   if err then
     return nil, "delete_txt_record: " .. err
   end
 
-  local record_ids, err = get_record_ids(self, zone_id, fqdn)
+  local record_ids, err = get_record_ids(self, zone_id, fqdn, content)
   if err then
     return nil, "delete_txt_record: " .. err
   end
@@ -163,8 +176,9 @@ function _M:delete_txt_record(fqdn)
         return nil, err
       end
 
-      if resp.status ~= 200 then
-        return nil, "delete_txt_record: dynv6 returned non 200 status: " .. resp.status .. " body: " .. resp.body
+      -- dynv6 returns 204 on success, and 404 for a record that is already gone
+      if resp.status ~= 204 and resp.status ~= 200 and resp.status ~= 404 then
+        return nil, "delete_txt_record: dynv6 returned status " .. resp.status .. " body: " .. resp.body
       end
   end
 

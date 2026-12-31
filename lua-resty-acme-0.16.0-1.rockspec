@@ -25,6 +25,7 @@ build = {
       ["resty.acme.challenge.tls-alpn-01"] = "lib/resty/acme/challenge/tls-alpn-01.lua",
       ["resty.acme.client"] = "lib/resty/acme/client.lua",
       ["resty.acme.dns_provider.cloudflare"] = "lib/resty/acme/dns_provider/cloudflare.lua",
+      ["resty.acme.dns_provider.dnspod-intl"] = "lib/resty/acme/dns_provider/dnspod-intl.lua",
       ["resty.acme.dns_provider.dynv6"] = "lib/resty/acme/dns_provider/dynv6.lua",
       ["resty.acme.eab.zerossl-com"] = "lib/resty/acme/eab/zerossl-com.lua",
       ["resty.acme.openssl"] = "lib/resty/acme/openssl.lua",
