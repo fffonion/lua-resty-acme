@@ -26,7 +26,7 @@ local SELF_EXPIRING = { ["http-01"] = true, ["tls-alpn-01"] = true }
 local TEST_TRY_NONCE_INFINITELY = not not os.getenv("TEST_TRY_NONCE_INFINITELY")
 
 local _M = {
-  _VERSION = '0.16.0'
+  _VERSION = '0.17.0'
 }
 local mt = {__index = _M}
 

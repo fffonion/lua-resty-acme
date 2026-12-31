@@ -1,11 +1,26 @@
 <a name="unreleased"></a>
 ## [Unreleased]
 
+
+<a name="0.17.0"></a>
+## [0.17.0] - 2026-12-31
 ### bug fixes
-- **client:** fix detection of processing state
+- **autossl:** cover dns-01 waits in the lock [aead5b1](https://github.com/fffonion/lua-resty-acme/commit/aead5b1809ad7c25824374beca3aed9a1f0efcc4)
+- **tests:** add dns-01 tests and update the CI [60a6cfa](https://github.com/fffonion/lua-resty-acme/commit/60a6cfa87e2b81eb367b6727aef4ba20a9e583c2)
 
 ### features
-- **storage/redis:** use atomic set ([#105](https://github.com/fffonion/lua-resty-acme/issues/105))
+- **autossl:** pass is_renew to domain_whitelist_callback ([#132](https://github.com/fffonion/lua-resty-acme/issues/132)) [d3482b3](https://github.com/fffonion/lua-resty-acme/commit/d3482b39231c9bc15a5cbc093ed920438f627a5d)
+- **client:** support dns-01 zones and cleanup [130d93d](https://github.com/fffonion/lua-resty-acme/commit/130d93db5694562ff616e569e2a46bb6fbedd970)
+- **providers:** add ID-based dns record functions [51799bf](https://github.com/fffonion/lua-resty-acme/commit/51799bfcbe0124a020803732a102725a70e9adbe)
+
+
+<a name="0.16.0"></a>
+## [0.16.0] - 2025-09-01
+### bug fixes
+- **client:** fix detection of processing state [4e65fac](https://github.com/fffonion/lua-resty-acme/commit/4e65fac83facda20d7f4dc5043e515daeb688c11)
+
+### features
+- **storage/redis:** use atomic set ([#105](https://github.com/fffonion/lua-resty-acme/issues/105)) [177275a](https://github.com/fffonion/lua-resty-acme/commit/177275ab175436c3effc9c670be99e714ef4ef83)
 
 
 <a name="0.15.0"></a>
@@ -329,7 +344,9 @@
 - **crypto:** ffi openssl supports generating ec certificates [bc9d989](https://github.com/fffonion/lua-resty-acme/commit/bc9d989b4eb8bfa954f2f1ab08b0449957a27402)
 
 
-[Unreleased]: https://github.com/fffonion/lua-resty-acme/compare/0.15.0...HEAD
+[Unreleased]: https://github.com/fffonion/lua-resty-acme/compare/0.17.0...HEAD
+[0.17.0]: https://github.com/fffonion/lua-resty-acme/compare/0.16.0...0.17.0
+[0.16.0]: https://github.com/fffonion/lua-resty-acme/compare/0.15.0...0.16.0
 [0.15.0]: https://github.com/fffonion/lua-resty-acme/compare/0.14.0...0.15.0
 [0.14.0]: https://github.com/fffonion/lua-resty-acme/compare/0.13.0...0.14.0
 [0.13.0]: https://github.com/fffonion/lua-resty-acme/compare/0.12.0...0.13.0
